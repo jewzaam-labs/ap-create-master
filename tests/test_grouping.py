@@ -171,3 +171,39 @@ class TestGetGroupMetadata:
         """Test that unknown frame type raises ValueError."""
         with pytest.raises(ValueError, match="Unknown frame type"):
             get_group_metadata({}, "unknown")
+
+
+class TestFilterlessGrouping:
+    """Filterless flats (filter "" or missing) group together, apart from filtered."""
+
+    @staticmethod
+    def _flat(filter_value, name):
+        headers = {
+            config.NORMALIZED_HEADER_TYPE: "flat",
+            config.NORMALIZED_HEADER_CAMERA: "ATR585M",
+            config.NORMALIZED_HEADER_SETTEMP: "-10.00",
+            config.NORMALIZED_HEADER_GAIN: "239",
+            config.NORMALIZED_HEADER_OFFSET: "150",
+            config.NORMALIZED_HEADER_READOUTMODE: "Low Conversion Gain",
+            config.NORMALIZED_HEADER_DATE: "2026-01-15",
+        }
+        if filter_value is not False:
+            headers[config.NORMALIZED_HEADER_FILTER] = filter_value
+        return {"path": name, "headers": headers}
+
+    def test_empty_none_and_missing_filter_share_one_group(self):
+        files = [
+            self._flat("", "a.fits"),
+            self._flat(None, "b.fits"),
+            self._flat(False, "c.fits"),  # FILTER key absent
+        ]
+        groups = group_files(files, "flat")
+        assert len(groups) == 1
+        (key,) = groups
+        assert key[1] == ""
+        assert len(groups[key]) == 3
+
+    def test_filterless_not_merged_with_filtered(self):
+        files = [self._flat("", "a.fits"), self._flat("L", "b.fits")]
+        groups = group_files(files, "flat")
+        assert len(groups) == 2
