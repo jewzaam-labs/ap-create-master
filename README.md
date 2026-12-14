@@ -117,7 +117,7 @@ Frames must have proper FITS keywords:
 - `OFFSET`: Offset setting
 - `READOUTMODE` or `READOUTM`: Readout mode
 - `EXPOSURE` or `EXPTIME`: Exposure time (for darks/flats)
-- `DATE-OBS`: Observation date (for flats)
+- `DATE` or `DATE-OBS`: Imaging night for flats. `DATE-OBS` is shifted by timezone offset and -12 hours so one night is one value; a `DATE` value from the file path (e.g. NINA `DATE_$DATEMINUS12$`) overrides it
 - `FILTER`: Filter name (for flats)
 
 ## Command Line Options
