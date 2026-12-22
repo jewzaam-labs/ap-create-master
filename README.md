@@ -19,6 +19,8 @@ This tool is part of the astrophotography pipeline. For comprehensive documentat
 - **[Pipeline Overview](https://github.com/jewzaam/ap-base/blob/main/docs/index.md)** - Full pipeline documentation
 - **[Workflow Guide](https://github.com/jewzaam/ap-base/blob/main/docs/workflow.md)** - Detailed workflow with diagrams
 - **[ap-create-master Reference](https://github.com/jewzaam/ap-base/blob/main/docs/tools/ap-create-master.md)** - API reference for this tool
+- **[Critical Information](CRITICAL_INFO.md)** - How PixInsight is driven for each master type
+- **[Test Plan](TEST_PLAN.md)** - Testing strategy
 
 ## Installation
 
@@ -26,6 +28,7 @@ This tool is part of the astrophotography pipeline. For comprehensive documentat
 
 ```bash
 make install-dev
+make check   # format, lint, typecheck, tests, coverage
 ```
 
 ### From Git
@@ -105,7 +108,7 @@ Masters are named with metadata for traceability:
 
 ## Requirements
 
-- Python 3.9+
+- Python 3.10+
 - PixInsight installed
 - `ap-common` package (installed automatically)
 
