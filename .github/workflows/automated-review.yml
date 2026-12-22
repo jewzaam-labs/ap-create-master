@@ -27,6 +27,8 @@ jobs:
           # Per-repo setting: the account that posts the automated review.
           REVIEWER: thelenorith
         run: |
+          # A failed gh/jq call must fail the gate, not count as zero open threads.
+          set -eo pipefail
           if [ "$DRAFT" = "true" ]; then echo "draft PR: reviewed once ready"; exit 0; fi
           # Marker is written by post-review.py; the review is a COMMENT pinned to the head commit.
           # --paginate emits one JSON array per page; slurp them so "last" is the newest across all pages.
@@ -46,5 +48,6 @@ jobs:
             | jq -s --arg r "$REVIEWER" '[.[].data.repository.pullRequest.reviewThreads.nodes[]
                 | select(.isResolved|not) | .comments.nodes[0] | select(.author.login==$r)
                 | select((.body|test("^#### S[0-9]+:"))|not)] | length')
+          case "$open" in ''|*[!0-9]*) echo "::error::could not count review threads"; exit 1;; esac
           echo "body findings: $loose, open threads: $open"
           if [ "$((loose + open))" -gt 0 ]; then echo "::error::$((loose + open)) unresolved critical/important finding(s)"; exit 1; fi
