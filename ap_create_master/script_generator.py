@@ -91,6 +91,7 @@ def generate_combined_script(
     dark_groups: List[Tuple[Dict[str, str], List[str]]],
     flat_groups: List[Tuple[Dict[str, str], List[str], Optional[str], Optional[str]]],
     log_file: str,
+    *,
     calibrated_base_dir: Optional[str] = None,
 ) -> str:
     """

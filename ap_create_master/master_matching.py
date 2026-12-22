@@ -97,8 +97,11 @@ def find_matching_master_for_flat(
             printStatus=False,
         )
     except Exception as e:
-        # If ap-common can't process the directory, we're done
-        logger.debug(f"Error scanning directory: {e}")
+        # A failed scan is not the same as "no master": say so at default verbosity
+        logger.warning(
+            f"Failed to scan {master_type} master directory {master_path}: {e}"
+        )
+        logger.debug("Scan failure details", exc_info=True)
         return None
 
     logger.debug(f"Found {len(matching_masters)} matching {master_type} master(s)")
@@ -114,7 +117,7 @@ def find_matching_master_for_flat(
     # For dark, need to match exposure time
     if master_type == "dark":
         return _find_best_dark_match(
-            matching_masters, flat_headers, flat_exposure_times
+            matching_masters, flat_headers, flat_exposure_times=flat_exposure_times
         )
 
     return None
@@ -123,6 +126,7 @@ def find_matching_master_for_flat(
 def _find_best_dark_match(
     matching_masters: Dict[str, Dict],
     flat_headers: Dict,
+    *,
     flat_exposure_times: Optional[List[float]] = None,
 ) -> Optional[str]:
     """

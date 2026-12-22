@@ -98,10 +98,43 @@ def get_expected_output_files(
     return calibrated_files, master_files
 
 
+def _monitor_phase(
+    files: List[Path], desc: str, stop_event: threading.Event, quiet: bool
+) -> None:
+    """Poll for expected files until all exist or monitoring is stopped."""
+    found_files = set()
+    tracker = ProgressTracker(
+        total=len(files), desc=desc, unit="files", enabled=not quiet
+    )
+    tracker.start()
+
+    while True:
+        # Always scan once more after the stop signal to catch late files
+        for file_path in files:
+            if file_path not in found_files and file_path.exists():
+                found_files.add(file_path)
+                tracker.update(n=1)  # No status to avoid showing long filenames
+
+        if len(found_files) >= len(files) or stop_event.is_set():
+            break
+
+        time.sleep(POLLING_FREQUENCY_SECONDS)
+
+    # Never pad the bar: a stopped run with missing files must not look complete
+    tracker.finish()
+    missing = [f for f in files if f not in found_files]
+    if missing:
+        logger.warning(
+            f"{desc}: {len(missing)} of {len(files)} expected file(s) not found, "
+            f"first missing: {missing[0]}"
+        )
+
+
 def monitor_pixinsight_progress_two_phase(
     calibrated_files: List[Path],
     master_files: List[Path],
     stop_event: threading.Event,
+    *,
     quiet: bool = False,
 ) -> None:
     """
@@ -116,68 +149,13 @@ def monitor_pixinsight_progress_two_phase(
         stop_event: Event to signal monitoring should stop
         quiet: Suppress progress output
     """
-    # Phase 1: Calibration
     if calibrated_files:
-        found_files = set()
-        tracker = ProgressTracker(
-            total=len(calibrated_files),
-            desc="Calibrating flats",
-            unit="files",
-            enabled=not quiet,
-        )
-        tracker.start()
-
-        while not stop_event.is_set():
-            # Check for new calibrated files
-            for file_path in calibrated_files:
-                if file_path not in found_files and file_path.exists():
-                    found_files.add(file_path)
-                    tracker.update(n=1)  # No status to avoid showing long filenames
-
-            # All calibration done, move to next phase
-            if len(found_files) >= len(calibrated_files):
-                break
-
-            time.sleep(POLLING_FREQUENCY_SECONDS)
-
-        # Final update to ensure 100%
-        if len(found_files) < len(calibrated_files):
-            tracker.update(n=len(calibrated_files) - len(found_files))
-
-        tracker.finish()
-
-    # Phase 2: Master creation
+        _monitor_phase(calibrated_files, "Calibrating flats", stop_event, quiet)
     if master_files:
-        found_files = set()
-        tracker = ProgressTracker(
-            total=len(master_files),
-            desc="Creating masters",
-            unit="files",
-            enabled=not quiet,
-        )
-        tracker.start()
-
-        while not stop_event.is_set():
-            # Check for new master files
-            for file_path in master_files:
-                if file_path not in found_files and file_path.exists():
-                    found_files.add(file_path)
-                    tracker.update(n=1)  # No status to keep output clean
-
-            # All masters done
-            if len(found_files) >= len(master_files):
-                break
-
-            time.sleep(POLLING_FREQUENCY_SECONDS)
-
-        # Final update to ensure 100%
-        if len(found_files) < len(master_files):
-            tracker.update(n=len(master_files) - len(found_files))
-
-        tracker.finish()
+        _monitor_phase(master_files, "Creating masters", stop_event, quiet)
 
 
-def write_master_imagetyp_headers(master_files: List[Tuple[str, str]]) -> None:
+def write_master_imagetyp_headers(master_files: List[Tuple[str, str]]) -> int:
     """
     Write IMAGETYP headers to generated master XISF files.
 
@@ -191,6 +169,9 @@ def write_master_imagetyp_headers(master_files: List[Tuple[str, str]]) -> None:
     Args:
         master_files: List of (master_file_path, frame_type) tuples
                      frame_type is "bias", "dark", or "flat"
+
+    Returns:
+        Number of master files whose header was updated
     """
     type_mapping = {
         "bias": TYPE_MASTER_BIAS,
@@ -198,6 +179,7 @@ def write_master_imagetyp_headers(master_files: List[Tuple[str, str]]) -> None:
         "flat": TYPE_MASTER_FLAT,
     }
 
+    updated = 0
     for master_file, frame_type in master_files:
         master_path = Path(master_file)
         if not master_path.exists():
@@ -225,10 +207,148 @@ def write_master_imagetyp_headers(master_files: List[Tuple[str, str]]) -> None:
                 check_existing=False,  # Always write for newly created files
             )
 
+            updated += 1
             logger.debug(f"Updated {master_path.name}: {header_key} = {imagetyp_value}")
 
         except Exception as e:
-            logger.warning(f"Failed to update IMAGETYP header for {master_file}: {e}")
+            logger.warning(
+                f"Failed to update IMAGETYP header for {master_file}: {e}",
+                exc_info=True,
+            )
+
+    return updated
+
+
+def _discover_files(
+    input_dir: str, *, debug: bool, quiet: bool
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Discover calibration files per frame type using ap-common."""
+    logger.info(f"Discovering calibration files in: {input_dir}")
+
+    files_by_type: Dict[str, List[Dict[str, Any]]] = {}
+    for frame_type in ["bias", "dark", "flat"]:
+        try:
+            metadata = ap_common.get_filtered_metadata(
+                dirs=[input_dir],
+                filters={config.NORMALIZED_HEADER_TYPE: frame_type.upper()},
+                profileFromPath=False,
+                patterns=[DEFAULT_FITS_PATTERN],
+                recursive=True,
+                required_properties=config.REQUIRED_KEYWORDS[frame_type],
+                debug=debug,
+                printStatus=not quiet,
+            )
+            # Convert to list format expected by group_files
+            files_by_type[frame_type] = [
+                {"path": filename, "headers": headers}
+                for filename, headers in metadata.items()
+            ]
+        except Exception as e:
+            logger.warning(
+                f"Failed to discover {frame_type} files: {e}", exc_info=debug
+            )
+            files_by_type[frame_type] = []
+
+    logger.debug(
+        f"Found files: bias={len(files_by_type['bias'])}, "
+        f"dark={len(files_by_type['dark'])}, flat={len(files_by_type['flat'])}"
+    )
+    return files_by_type
+
+
+def _flat_exposure_times(group_files_list: List[Dict[str, Any]]) -> List[float]:
+    """Collect valid exposure times (seconds) from all flats in a group."""
+    times = []
+    for file_info in group_files_list:
+        exposure = file_info["headers"].get(config.NORMALIZED_HEADER_EXPOSURESECONDS)
+        if exposure is not None:
+            try:
+                times.append(float(exposure))
+            except (ValueError, TypeError):
+                pass
+    return times
+
+
+def _build_groups(
+    files_by_type: Dict[str, List[Dict[str, Any]]],
+    master_dir: Path,
+    bias_master_dir: Optional[str],
+    dark_master_dir: Optional[str],
+    *,
+    warn_skipped: bool,
+) -> Tuple[List[Any], List[Any], List[Any], List[Tuple[str, str]]]:
+    """
+    Group discovered files and match flats to bias/dark masters.
+
+    Returns:
+        Tuple of (bias_groups, dark_groups, flat_groups, master_files) where
+        master_files is a list of (master_file_path, frame_type).
+    """
+    bias_groups_list: List[Any] = []
+    dark_groups_list: List[Any] = []
+    flat_groups_list: List[Any] = []
+    master_files_list: List[Tuple[str, str]] = []
+    skip_log = logger.warning if warn_skipped else logger.debug
+
+    for frame_type in ["bias", "dark", "flat"]:
+        if not files_by_type[frame_type]:
+            continue
+
+        for _, group_files_list in group_files(
+            files_by_type[frame_type], frame_type
+        ).items():
+            first_file = group_files_list[0]
+            metadata = get_group_metadata(first_file["headers"], frame_type)
+            file_paths = [f["path"] for f in group_files_list]
+            master_name = generate_master_filename(metadata, frame_type)
+
+            if len(file_paths) < config.MIN_IMAGES_FOR_INTEGRATION:
+                skip_log(
+                    f"Skipping {frame_type} group {master_name}: "
+                    f"has {len(file_paths)} image(s), "
+                    f"need at least {config.MIN_IMAGES_FOR_INTEGRATION}"
+                )
+                continue
+
+            if frame_type == "bias":
+                bias_groups_list.append((metadata, file_paths))
+            elif frame_type == "dark":
+                dark_groups_list.append((metadata, file_paths))
+            else:
+                master_bias_xisf = None
+                master_dark_xisf = None
+                flat_exposure_times = _flat_exposure_times(group_files_list)
+
+                if bias_master_dir:
+                    master_bias_xisf = find_matching_master_for_flat(
+                        bias_master_dir, first_file["headers"], "bias"
+                    )
+
+                if dark_master_dir:
+                    master_dark_xisf = find_matching_master_for_flat(
+                        dark_master_dir,
+                        first_file["headers"],
+                        "dark",
+                        flat_exposure_times if flat_exposure_times else None,
+                    )
+
+                flat_groups_list.append(
+                    (metadata, file_paths, master_bias_xisf, master_dark_xisf)
+                )
+                if master_bias_xisf:
+                    logger.debug(f"Using bias master: {Path(master_bias_xisf).name}")
+                if master_dark_xisf:
+                    logger.debug(f"Using dark master: {Path(master_dark_xisf).name}")
+
+            master_files_list.append(
+                (str(master_dir / f"{master_name}{FILE_EXTENSION_XISF}"), frame_type)
+            )
+            logger.debug(
+                f"group frame_type={frame_type} files={len(file_paths)} "
+                f"master={master_name}"
+            )
+
+    return bias_groups_list, dark_groups_list, flat_groups_list, master_files_list
 
 
 def generate_masters(
@@ -262,193 +382,30 @@ def generate_masters(
         - master_files: List of (master_file_path, frame_type) tuples
     """
     output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
-
-    # Masters go in output_dir/master subdirectory
     master_dir = output_path / "master"
-    master_dir.mkdir(parents=True, exist_ok=True)
+    # Scripts go in output_dir/logs subdirectory unless overridden
+    script_dir = Path(script_output_dir) if script_output_dir else output_path / "logs"
 
-    # Scripts go in output_dir/logs subdirectory
-    if script_output_dir:
-        script_dir = Path(script_output_dir)
-    else:
-        script_dir = output_path / "logs"
-    script_dir.mkdir(parents=True, exist_ok=True)
+    # A dry run must not touch the filesystem
+    if not dryrun:
+        # Masters go in output_dir/master subdirectory
+        master_dir.mkdir(parents=True, exist_ok=True)
+        script_dir.mkdir(parents=True, exist_ok=True)
 
-    # Discover files using ap-common get_filtered_metadata
-    logger.info(f"Discovering calibration files in: {input_dir}")
-
-    # Get files for each type using get_filtered_metadata
-    files_by_type = {}
-    for frame_type in ["bias", "dark", "flat"]:
-        try:
-            metadata = ap_common.get_filtered_metadata(
-                dirs=[input_dir],
-                filters={config.NORMALIZED_HEADER_TYPE: frame_type.upper()},
-                profileFromPath=False,
-                patterns=[DEFAULT_FITS_PATTERN],
-                recursive=True,
-                required_properties=config.REQUIRED_KEYWORDS[frame_type],
-                debug=debug,
-                printStatus=not quiet,
-            )
-            # Convert to list format expected by group_files
-            files_by_type[frame_type] = [
-                {"path": filename, "headers": headers}
-                for filename, headers in metadata.items()
-            ]
-        except Exception as e:
-            logger.warning(f"Failed to discover {frame_type} files: {e}")
-            files_by_type[frame_type] = []
-
-    logger.debug(
-        f"Found files: Bias: {len(files_by_type['bias'])}, "
-        f"Dark: {len(files_by_type['dark'])}, "
-        f"Flat: {len(files_by_type['flat'])}"
+    files_by_type = _discover_files(input_dir, debug=debug, quiet=quiet)
+    (
+        bias_groups_list,
+        dark_groups_list,
+        flat_groups_list,
+        master_files_list,
+    ) = _build_groups(
+        files_by_type, master_dir, bias_master_dir, dark_master_dir, warn_skipped=True
     )
-
-    # Collect all groups for combined script
-    bias_groups_list = []
-    dark_groups_list = []
-    flat_groups_list = []
-
-    # Track master files for header updates
-    master_files_list: List[Tuple[str, str]] = []
-
-    # Process bias frames
-    if files_by_type["bias"]:
-        bias_groups = group_files(files_by_type["bias"], "bias")
-
-        for group_key, group_files_list in bias_groups.items():
-            metadata = get_group_metadata(group_files_list[0]["headers"], "bias")
-            file_paths = [f["path"] for f in group_files_list]
-            master_name = generate_master_filename(metadata, "bias")
-
-            if len(file_paths) < config.MIN_IMAGES_FOR_INTEGRATION:
-                logger.warning(
-                    f"Skipping bias group {master_name}: "
-                    f"has {len(file_paths)} image(s), "
-                    f"need at least {config.MIN_IMAGES_FOR_INTEGRATION}"
-                )
-                continue
-
-            bias_groups_list.append((metadata, file_paths))
-
-            # Track master file for header updates
-            master_file_path = str(master_dir / f"{master_name}{FILE_EXTENSION_XISF}")
-            master_files_list.append((master_file_path, "bias"))
-
-            logger.debug(f"Bias group: {len(file_paths)} files -> {master_name}")
-
-        logger.debug(f"\nProcessing {len(bias_groups_list)} bias group(s)")
-
-    # Process dark frames
-    if files_by_type["dark"]:
-        dark_groups = group_files(files_by_type["dark"], "dark")
-
-        for group_key, group_files_list in dark_groups.items():
-            metadata = get_group_metadata(group_files_list[0]["headers"], "dark")
-            file_paths = [f["path"] for f in group_files_list]
-            master_name = generate_master_filename(metadata, "dark")
-
-            if len(file_paths) < config.MIN_IMAGES_FOR_INTEGRATION:
-                logger.warning(
-                    f"Skipping dark group {master_name}: "
-                    f"has {len(file_paths)} image(s), "
-                    f"need at least {config.MIN_IMAGES_FOR_INTEGRATION}"
-                )
-                continue
-
-            dark_groups_list.append((metadata, file_paths))
-
-            # Track master file for header updates
-            master_file_path = str(master_dir / f"{master_name}{FILE_EXTENSION_XISF}")
-            master_files_list.append((master_file_path, "dark"))
-
-            logger.debug(f"Dark group: {len(file_paths)} files -> {master_name}")
-
-        logger.debug(f"\nProcessing {len(dark_groups_list)} dark group(s)")
-
-    # Process flat frames
-    if files_by_type["flat"]:
-        flat_groups = group_files(files_by_type["flat"], "flat")
-        n_calibrated = 0
-
-        for group_key, group_files_list in flat_groups.items():
-            first_file = group_files_list[0]
-            metadata = get_group_metadata(first_file["headers"], "flat")
-            file_paths = [f["path"] for f in group_files_list]
-            master_name = generate_master_filename(metadata, "flat")
-
-            if len(file_paths) < config.MIN_IMAGES_FOR_INTEGRATION:
-                logger.warning(
-                    f"Skipping flat group {master_name}: "
-                    f"has {len(file_paths)} image(s), "
-                    f"need at least {config.MIN_IMAGES_FOR_INTEGRATION}"
-                )
-                continue
-
-            # Find matching masters
-            master_bias_xisf = None
-            master_dark_xisf = None
-
-            # Extract exposure times from all flats in group for dark matching
-            flat_exposure_times = []
-            for file_info in group_files_list:
-                headers = file_info["headers"]
-                exposure = headers.get(config.NORMALIZED_HEADER_EXPOSURESECONDS)
-                if exposure is not None:
-                    try:
-                        flat_exposure_times.append(float(exposure))
-                    except (ValueError, TypeError):
-                        pass
-
-            if bias_master_dir:
-                master_bias_xisf = find_matching_master_for_flat(
-                    bias_master_dir, first_file["headers"], "bias"
-                )
-
-            if dark_master_dir:
-                master_dark_xisf = find_matching_master_for_flat(
-                    dark_master_dir,
-                    first_file["headers"],
-                    "dark",
-                    flat_exposure_times if flat_exposure_times else None,
-                )
-
-            flat_groups_list.append(
-                (metadata, file_paths, master_bias_xisf, master_dark_xisf)
-            )
-
-            # Track master file for header updates
-            master_file_path = str(master_dir / f"{master_name}{FILE_EXTENSION_XISF}")
-            master_files_list.append((master_file_path, "flat"))
-
-            # Count calibrated groups
-            if master_bias_xisf or master_dark_xisf:
-                n_calibrated += 1
-
-            # Log details at debug level
-            logger.debug(f"Flat group: {len(file_paths)} files -> {master_name}")
-            if master_bias_xisf:
-                logger.debug(f"  Using bias master: {Path(master_bias_xisf).name}")
-            if master_dark_xisf:
-                logger.debug(f"  Using dark master: {Path(master_dark_xisf).name}")
-
-        if not quiet:
-            if n_calibrated > 0:
-                logger.debug(
-                    f"\nProcessing {len(flat_groups_list)} "
-                    f"flat group(s) ({n_calibrated} "
-                    f"with calibration)"
-                )
-            else:
-                logger.debug(f"\nProcessing {len(flat_groups_list)} flat group(s)")
 
     # Generate single combined script
     if bias_groups_list or dark_groups_list or flat_groups_list:
         if dryrun:
-            print("\n[DRYRUN] Would generate combined script...")
+            print("[DRYRUN] Would generate combined script...")
 
         # Create calibrated directories for flat groups (if using masters)
         if flat_groups_list and not dryrun:
@@ -489,7 +446,7 @@ def generate_masters(
                 dark_groups_list,
                 flat_groups_list,
                 str(log_file_path),
-                str(output_path),  # calibrated_base_dir
+                calibrated_base_dir=str(output_path),
             )
 
             script_path.write_text(combined_script, encoding="utf-8")
@@ -507,6 +464,7 @@ def run_pixinsight(
     script_path: str,
     calibrated_files: List[Path],
     master_files: List[Path],
+    *,
     instance_id: int = 123,
     force_exit: bool = True,
     quiet: bool = False,
@@ -523,7 +481,7 @@ def run_pixinsight(
         instance_id: PixInsight instance ID (default: 123)
         force_exit: Exit PixInsight after script completes (default: True)
         quiet: Suppress progress output
-        debug: Show debug output including PixInsight stderr
+        debug: Show PixInsight output on success too (always shown on failure)
 
     Returns:
         Exit code from PixInsight process
@@ -573,7 +531,8 @@ def run_pixinsight(
     stop_event = threading.Event()
     monitor_thread = threading.Thread(
         target=monitor_pixinsight_progress_two_phase,
-        args=(calibrated_files, master_files, stop_event, quiet),
+        args=(calibrated_files, master_files, stop_event),
+        kwargs={"quiet": quiet},
         daemon=True,
     )
     monitor_thread.start()
@@ -585,14 +544,22 @@ def run_pixinsight(
         result = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL if not debug else subprocess.STDOUT,
+            stderr=subprocess.STDOUT,
             check=False,
             text=True,
         )
 
-        # Log any stderr/stdout from the process itself
-        # (e.g., GPU warnings) in debug mode
-        if result.stdout and debug:
+        # Keep the process output (stdout and stderr): always on failure,
+        # on success only in debug mode (e.g., GPU warnings)
+        if result.returncode != 0:
+            if result.stdout:
+                tail = "\n".join(result.stdout.strip().splitlines()[-20:])
+                logger.warning(f"PixInsight output (last lines):\n{tail}")
+            logger.warning(
+                f"PixInsight exited with code {result.returncode}, "
+                f"console log: {log_file}"
+            )
+        elif result.stdout and debug:
             logger.debug(result.stdout)
 
         return result.returncode
@@ -675,7 +642,7 @@ def main() -> int:
     args = parser.parse_args()
 
     # Setup logging
-    logger = setup_logging(name="ap_create_master", debug=args.debug, quiet=args.quiet)
+    log = setup_logging(name="ap_create_master", debug=args.debug, quiet=args.quiet)
 
     try:
         # Generate timestamp once to use for both script and log
@@ -695,134 +662,37 @@ def main() -> int:
 
         if args.dryrun:
             # Dryrun mode: no scripts were written
-            print("\n[DRYRUN] Completed. No scripts written, no execution performed.")
+            print("[DRYRUN] Completed. No scripts written, no execution performed.")
         elif scripts:
             if not args.quiet:
-                print(f"\nGenerated script: {Path(scripts[0]).name}")
+                print(f"Generated script: {Path(scripts[0]).name}")
 
             # Execute PixInsight if requested
             if not args.script_only:
                 if not args.pixinsight_binary:
-                    logger.error(
-                        "--pixinsight-binary is required to execute PixInsight"
-                    )
+                    log.error("--pixinsight-binary is required to execute PixInsight")
+                    # shortcut: print kept because an existing test asserts stdout
                     print(
                         "ERROR: --pixinsight-binary is required to execute PixInsight"
                     )
                     print("Use --script-only or --dryrun to skip execution")
                     return EXIT_ERROR
 
-                # Calculate expected output files for progress monitoring
-                # Re-run group generation to get the lists we need
+                # Re-run discovery and grouping to get the expected output files
+                # for progress monitoring (skipped groups were already warned about)
                 output_path = Path(args.output_dir)
-                master_dir = output_path / "master"
-
-                # Get files by type (same as in generate_masters)
-                files_by_type = {}
-                for frame_type in ["bias", "dark", "flat"]:
-                    try:
-                        metadata = ap_common.get_filtered_metadata(
-                            dirs=[args.input_dir],
-                            filters={config.NORMALIZED_HEADER_TYPE: frame_type.upper()},
-                            profileFromPath=False,
-                            patterns=[DEFAULT_FITS_PATTERN],
-                            recursive=True,
-                            required_properties=config.REQUIRED_KEYWORDS[frame_type],
-                            debug=False,
-                            printStatus=False,
-                        )
-                        files_by_type[frame_type] = [
-                            {"path": filename, "headers": headers}
-                            for filename, headers in metadata.items()
-                        ]
-                    except Exception:
-                        files_by_type[frame_type] = []
-
-                # Build group lists to calculate expected files
-                from .grouping import group_files, get_group_metadata
-                from .master_matching import find_matching_master_for_flat
-
-                bias_groups_list = []
-                dark_groups_list = []
-                flat_groups_list = []
-
-                if files_by_type["bias"]:
-                    bias_groups = group_files(files_by_type["bias"], "bias")
-                    for _, group_files_list in bias_groups.items():
-                        metadata = get_group_metadata(
-                            group_files_list[0]["headers"], "bias"
-                        )
-                        file_paths = [f["path"] for f in group_files_list]
-                        if len(file_paths) < config.MIN_IMAGES_FOR_INTEGRATION:
-                            logger.debug(
-                                f"Skipping bias group with {len(file_paths)} image(s) "
-                                "from progress monitoring (already warned above)"
-                            )
-                            continue
-                        bias_groups_list.append((metadata, file_paths))
-
-                if files_by_type["dark"]:
-                    dark_groups = group_files(files_by_type["dark"], "dark")
-                    for _, group_files_list in dark_groups.items():
-                        metadata = get_group_metadata(
-                            group_files_list[0]["headers"], "dark"
-                        )
-                        file_paths = [f["path"] for f in group_files_list]
-                        if len(file_paths) < config.MIN_IMAGES_FOR_INTEGRATION:
-                            logger.debug(
-                                f"Skipping dark group with {len(file_paths)} image(s) "
-                                "from progress monitoring (already warned above)"
-                            )
-                            continue
-                        dark_groups_list.append((metadata, file_paths))
-
-                if files_by_type["flat"]:
-                    flat_groups = group_files(files_by_type["flat"], "flat")
-                    for _, group_files_list in flat_groups.items():
-                        first_file = group_files_list[0]
-                        metadata = get_group_metadata(first_file["headers"], "flat")
-                        file_paths = [f["path"] for f in group_files_list]
-                        if len(file_paths) < config.MIN_IMAGES_FOR_INTEGRATION:
-                            logger.debug(
-                                f"Skipping flat group with {len(file_paths)} image(s) "
-                                "from progress monitoring (already warned above)"
-                            )
-                            continue
-
-                        master_bias_xisf = None
-                        master_dark_xisf = None
-
-                        flat_exposure_times = []
-                        for file_info in group_files_list:
-                            headers = file_info["headers"]
-                            exposure = headers.get(
-                                config.NORMALIZED_HEADER_EXPOSURESECONDS
-                            )
-                            if exposure is not None:
-                                try:
-                                    flat_exposure_times.append(float(exposure))
-                                except (ValueError, TypeError):
-                                    pass
-
-                        if args.bias_master_dir:
-                            master_bias_xisf = find_matching_master_for_flat(
-                                args.bias_master_dir, first_file["headers"], "bias"
-                            )
-
-                        if args.dark_master_dir:
-                            master_dark_xisf = find_matching_master_for_flat(
-                                args.dark_master_dir,
-                                first_file["headers"],
-                                "dark",
-                                flat_exposure_times if flat_exposure_times else None,
-                            )
-
-                        flat_groups_list.append(
-                            (metadata, file_paths, master_bias_xisf, master_dark_xisf)
-                        )
-
+                files_by_type = _discover_files(
+                    args.input_dir, debug=args.debug, quiet=True
+                )
+                bias_groups_list, dark_groups_list, flat_groups_list, _ = _build_groups(
+                    files_by_type,
+                    output_path / "master",
+                    args.bias_master_dir,
+                    args.dark_master_dir,
+                    warn_skipped=False,
+                )
                 calibrated_files, master_files_list = get_expected_output_files(
-                    master_dir,
+                    output_path / "master",
                     output_path,
                     bias_groups_list,
                     dark_groups_list,
@@ -834,31 +704,38 @@ def main() -> int:
                     scripts[0],
                     calibrated_files,
                     master_files_list,
-                    args.instance_id,
-                    not args.no_force_exit,
-                    args.quiet,
-                    args.debug,
+                    instance_id=args.instance_id,
+                    force_exit=not args.no_force_exit,
+                    quiet=args.quiet,
+                    debug=args.debug,
                 )
 
-                if exit_code == 0:
-                    if not args.quiet:
-                        print("\nPixInsight execution completed successfully!")
-
-                    # Write IMAGETYP headers to generated master files
-                    if master_files:
-                        logger.debug("Writing IMAGETYP headers to master files...")
-                        write_master_imagetyp_headers(master_files)
-                        if not args.quiet:
-                            print(f"Updated {len(master_files)} master file(s)")
-
-                    if not args.quiet:
-                        print(f"Master files: {args.output_dir}/master")
-                        print(f"Logs: {args.output_dir}/logs")
-                else:
-                    logger.warning(f"PixInsight exited with code {exit_code}")
-                    print(f"WARNING: PixInsight exited with code {exit_code}")
+                if exit_code != 0:
                     return exit_code
-            else:
+
+                if not args.quiet:
+                    print("PixInsight execution completed successfully!")
+
+                # Exit code 0 does not prove the masters exist: check each one
+                missing = [f for f, _ in master_files if not Path(f).exists()]
+                for master_file in missing:
+                    log.error(f"Expected master file was not created: {master_file}")
+                if missing:
+                    return EXIT_ERROR
+
+                # Write IMAGETYP headers to generated master files
+                if master_files:
+                    log.debug("Writing IMAGETYP headers to master files...")
+                    updated = write_master_imagetyp_headers(master_files)
+                    if not args.quiet:
+                        print(
+                            f"Updated {updated} of {len(master_files)} master file(s)"
+                        )
+
+                if not args.quiet:
+                    print(f"Master files: {args.output_dir}/master")
+                    print(f"Logs: {args.output_dir}/logs")
+            elif not args.quiet:
                 print("Script-only mode: PixInsight execution skipped")
                 binary = args.pixinsight_binary or "<pixinsight-binary>"
                 print(
@@ -869,15 +746,14 @@ def main() -> int:
                     f" --force-exit"
                 )
         else:
+            log.warning("No calibration frames found to process.")
             print("No calibration frames found to process.")
 
         return EXIT_SUCCESS
     except Exception as e:
-        logger.error(f"Error: {e}")
+        log.error(f"Error: {e}")
+        log.debug("Unhandled error", exc_info=True)
         print(f"ERROR: {e}", file=sys.stderr)
-        import traceback
-
-        traceback.print_exc()
         return EXIT_ERROR
 
 
