@@ -92,9 +92,9 @@ P.useBufferThreads = true;
 P.maxBufferThreads = 0;
 
 {% if group.master_bias_enabled or group.master_dark_enabled %}
-console.writeln("Integrating calibrated flat frames: {{ group.master_name }}");
+console.writeln("Integrating calibrated flat frames: {{ group.master_name | escape_js }}");
 {% else %}
-console.writeln("Integrating raw flat frames (no calibration): {{ group.master_name }}");
+console.writeln("Integrating raw flat frames (no calibration): {{ group.master_name | escape_js }}");
 {% endif %}
 console.writeln("Number of images to integrate: " + P.images.length);
 for (var i = 0; i < P.images.length; i++) {

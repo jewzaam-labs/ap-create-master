@@ -263,3 +263,32 @@ class TestGenerateCombinedScript:
         # Should NOT use File.findFiles (that was the bug)
         assert "File.findFiles" not in script
         assert "FlagCaseInsensitive" not in script
+
+
+class TestJsInjection:
+    """Untrusted header values must not break out of JS string literals."""
+
+    def test_escape_newlines_and_line_separators(self):
+        result = escape_js_string('a\nb\r\u2028\u2029"')
+        assert "\n" not in result
+        assert "\r" not in result
+        assert "\u2028" not in result
+        assert "\u2029" not in result
+        assert result == 'a\\nb\\r\\u2028\\u2029\\"'
+
+    @patch("ap_common.denormalize_header")
+    def test_filename_whitelists_characters(self, mock_denormalize):
+        mock_denormalize.return_value = "INSTRUME"
+        metadata = {config.NORMALIZED_HEADER_CAMERA: 'x");evil();//\n'}
+        filename = generate_master_filename(metadata, "bias")
+        for char in '"();\n/':
+            assert char not in filename
+
+    @patch("ap_common.denormalize_header")
+    def test_script_has_no_injected_code(self, mock_denormalize):
+        mock_denormalize.return_value = "INSTRUME"
+        metadata = {config.NORMALIZED_HEADER_CAMERA: 'x");evil();//'}
+        script = generate_combined_script(
+            "/out", [(metadata, ["/a.fits", "/b.fits"])], [], [], "/log.txt"
+        )
+        assert "evil();" not in script

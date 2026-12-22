@@ -77,7 +77,7 @@ P.maxFileReadThreads = 0;
 P.maxFileWriteThreads = 0;
 
 console.show();
-console.writeln("Calibrating flat frames for: {{ group.master_name }}");
+console.writeln("Calibrating flat frames for: {{ group.master_name | escape_js }}");
 console.writeln("Number of target frames: " + P.targetFrames.length);
 for (var i = 0; i < P.targetFrames.length; i++) {
     console.writeln("  [" + i + "] " + P.targetFrames[i][1]);

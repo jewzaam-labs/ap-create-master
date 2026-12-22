@@ -82,7 +82,7 @@ P.useBufferThreads = true;
 P.maxBufferThreads = 0;
 
 console.show();
-console.writeln("Generating bias master: {{ group.master_name }}");
+console.writeln("Generating bias master: {{ group.master_name | escape_js }}");
 console.writeln("Number of images to integrate: " + P.images.length);
 for (var i = 0; i < P.images.length; i++) {
     console.writeln("  [" + i + "] " + P.images[i][1]);
