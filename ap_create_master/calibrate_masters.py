@@ -716,14 +716,8 @@ def main() -> int:
                 if not args.quiet:
                     print("PixInsight execution completed successfully!")
 
-                # Exit code 0 does not prove the masters exist: check each one
-                missing = [f for f, _ in master_files if not Path(f).exists()]
-                for master_file in missing:
-                    log.error(f"Expected master file was not created: {master_file}")
-                if missing:
-                    return EXIT_ERROR
-
-                # Write IMAGETYP headers to generated master files
+                # Normalize headers on whatever masters exist (the helper skips
+                # missing files), so a partial failure keeps the good outputs consistent
                 if master_files:
                     log.debug("Writing IMAGETYP headers to master files...")
                     updated = write_master_imagetyp_headers(master_files)
@@ -731,6 +725,13 @@ def main() -> int:
                         print(
                             f"Updated {updated} of {len(master_files)} master file(s)"
                         )
+
+                # Exit code 0 does not prove the masters exist: check each one
+                missing = [f for f, _ in master_files if not Path(f).exists()]
+                for master_file in missing:
+                    log.error(f"Expected master file was not created: {master_file}")
+                if missing:
+                    return EXIT_ERROR
 
                 if not args.quiet:
                     print(f"Master files: {args.output_dir}/master")

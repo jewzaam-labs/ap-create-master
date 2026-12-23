@@ -149,6 +149,24 @@ def test_main_fails_when_expected_master_missing(pixinsight_run, caplog):
     assert "masterBias.xisf" in caplog.text
 
 
+def test_main_writes_headers_for_existing_masters_when_one_missing(tmp_path):
+    good, bad = tmp_path / "good.xisf", tmp_path / "bad.xisf"
+    good.write_text("x")
+    files = [(str(good), "bias"), (str(bad), "dark")]
+    with (
+        patch(f"{MODULE}.generate_masters", return_value=(["s.js"], files)),
+        patch(
+            f"{MODULE}._discover_files",
+            return_value={"bias": [], "dark": [], "flat": []},
+        ),
+        patch(f"{MODULE}.run_pixinsight", return_value=0),
+        patch(f"{MODULE}.write_master_imagetyp_headers", return_value=1) as write,
+    ):
+        code = run_main(["/in", "/out", "--pixinsight-binary", "/pi", "-q"])
+    assert code == 1
+    write.assert_called_once_with(files)
+
+
 def test_main_invalid_arguments_exit():
     with pytest.raises(SystemExit):
         run_main(["/in", "/out", "--instance-id", "abc"])
