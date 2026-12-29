@@ -541,12 +541,21 @@ def run_pixinsight(
     # Console output is logged by PixInsight via
     # Console.beginLog() in the script
     try:
+        # Start minimized without stealing focus (Windows only).
+        popen_kwargs: Dict[str, Any] = {}
+        if sys.platform == "win32":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+            popen_kwargs["startupinfo"] = startupinfo
+
         result = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             check=False,
             text=True,
+            **popen_kwargs,
         )
 
         # Keep the process output (stdout and stderr): always on failure,

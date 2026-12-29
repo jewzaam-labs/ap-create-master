@@ -951,6 +951,8 @@ class TestPixInsightExecution:
         assert "--automation-mode" in cmd
         assert "-n=123" in cmd
         assert f"-r={script_path}" in cmd
+        if sys.platform == "win32":
+            assert call_args[1]["startupinfo"].wShowWindow == 7
         assert "--force-exit" in cmd
 
     @patch("subprocess.run")
